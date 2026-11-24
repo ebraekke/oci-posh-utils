@@ -1,10 +1,14 @@
 #Requires -Modules OCI.PSModules.Core
 <#
 .SYNOPSIS
-    Launch an OCI compute node (Ubuntu 24.04) for the DB lab: control (ctl) or database (db) node.
+    Launch an OCI compute node for the DB lab: control (ctl) or database (db) node,
+    on Oracle Linux 9 (ctl) or Ubuntu 24.04 (db).
 
 .DESCRIPTION
-    Battle-tested request assembly with the naming/input contract of Nov 15.
+    Battle-tested request assembly, type+OS driven (contracts of Nov 15 / Nov 24).
+    Platform mapping: ctl → Oracle Linux 9 (Bastion agent unavailable on Ubuntu);
+    db → Ubuntu 24.04. -Os overrides per type and drives pinned image, user data
+    (userdata/<Type>-<Os>.yml), SSH user, and the OS tag in the node name.
     Placement: single AD (az1), fault domain selectable 1..3 (set both in name and in the request).
     Boot source: SourceDetails (InstanceSourceViaImageDetails). The top-level imageId is deprecated —
     sending it alone yields 400 CannotParseRequest (proven by A/B test Nov 15).
@@ -12,11 +16,16 @@
     Bastion plugin enabled at launch; InstanceOptions legacy-endpoint flags guard-set (tenancy
     requirement, Nov 13 finding). InstanceOptions naming drifted across SDK versions — hence reflection.
 
-    Remove using
+.NOTES
+    Lifecycle counterpart — remove a node:
         Invoke-OCIComputeTerminateInstance -InstanceId 'ocid1.instance.oc1.eu-frankfurt-1.<hash>' -Force
 
 .PARAMETER Type
     Node role: 'ctl' or 'db'. Drives the name prefix.
+
+.PARAMETER Os
+    Node OS: 'ol9' or 'ubuntu'. Optional; default is type-driven (ctl → ol9, db → ubuntu).
+    Drives the pinned image default, user data file, SSH user, and the OS tag in the name.
 
 .PARAMETER CompartmentId
     Compartment OCID (ocid1.compartment...).
@@ -43,13 +52,15 @@
     Memory (GB) for Flex shapes. Default 32.
 
 .PARAMETER ImageId
-    Pinned Ubuntu 24.04 image (2026-11-05 build, amd64, standard).
-    Provenance: Get-OCIComputeImagesList -OperatingSystem Canonical -OperatingSystemVersion 24.04
+    Optional override; default = pinned image per -Os.
+    ubuntu: Canonical-Ubuntu-24.04-2026.11.05-0 (amd64, standard). Provenance:
+    Get-OCIComputeImagesList -OperatingSystem Canonical -OperatingSystemVersion 24.04
     -SortBy TIMECREATED; newest non-Minimal non-aarch64 build.
+    ol9: Oracle Linux 9 image from the Nov 13 CLI config (verified AVAILABLE Nov 13).
 
 .PARAMETER UserDataFile
-        Optional cloud-init override. Defaults to the type-driven convention:
-    userdata/<Type>.yml (relative to repo root). File must exist — fail fast, no bare nodes.
+    Optional cloud-init override. Defaults to the type+OS convention:
+    userdata/<Type>-<Os>.yml (relative to repo root). File must exist — fail fast, no bare nodes.
 
 .PARAMETER OciProfile
     OCI config profile. Default 'DEFAULT'. (Renamed from $Profile to avoid shadowing $PROFILE.)
@@ -58,14 +69,24 @@
     OCI config file path. The PEM signing key lives there, never in repo.
 
 .EXAMPLE
+    ## db node → Ubuntu 24.04 (userdata/db-ubuntu.yml, pinned Ubuntu image)
     ./Launch_Node.ps1 -Type db -CompartmentId ocid1.compartment... -SubnetId ocid1.subnet... `
-        -SshAuthorizedKey (Get-Content ~/.ssh/lab.pub -Raw) -FaultDomain 3 -UserDataFile ./db-cloud-init.yml
+        -SshAuthorizedKey (Get-Content ~/.ssh/lab.pub -Raw) -FaultDomain 3
+
+.EXAMPLE
+    ## ctl node → Oracle Linux 9 (userdata/ctl-ol9.yml, pinned OL9 image)
+    ./Launch_Node.ps1 -Type ctl -CompartmentId ocid1.compartment... -SubnetId ocid1.subnet... `
+        -SshAuthorizedKey (Get-Content ~/.ssh/lab.pub -Raw) -FaultDomain 1
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, HelpMessage = 'Node role: ctl or db')]
     [ValidateSet('ctl', 'db')]
     [string]$Type,
+
+    [Parameter(HelpMessage = 'Node OS (type default: ctl=ol9, db=ubuntu)')]
+    [ValidateSet('ol9', 'ubuntu')]
+    [string]$Os,
 
     [Parameter(Mandatory, HelpMessage = 'Compartment OCID')]
     [ValidatePattern('^ocid1\.compartment\.')]
@@ -94,10 +115,10 @@ param(
     [Parameter(HelpMessage = 'Memory in GB (32)')]
     [double]$MemoryInGBs = 32,
 
-    [Parameter(HelpMessage = 'Pinned Ubuntu 24.04 image OCID')]
-    [string]$ImageId = 'ocid1.image.oc1.eu-frankfurt-1.aaaaaaaaeekiht2vsggacys5dn4oejs2lhvmmlkbbnx5sn2jm3sbwzyjrkyq',
+    [Parameter(HelpMessage = 'Image override; default = pinned image per -Os')]
+    [string]$ImageId,
 
-    [Parameter(HelpMessage = 'Cloud-init override; default userdata/<Type>.yml')]
+    [Parameter(HelpMessage = 'Cloud-init override; default userdata/<Type>-<Os>.yml')]
     [string]$UserDataFile,
 
     [Parameter(HelpMessage = 'OCI config profile (DEFAULT)')]
@@ -123,21 +144,31 @@ try {
         throw "SshAuthorizedKey does not look like SSH PUBLIC key material (private key or wrong content)"
     }
 
+    ## Platform mapping (Nov 24): ctl → OL9 (Bastion agent unavailable on Ubuntu), db → Ubuntu.
+    if (-not $Os) { $Os = if ($Type -eq 'ctl') { 'ol9' } else { 'ubuntu' } }
+
+    ## Pinned images per OS (default for -ImageId; override with -ImageId)
+    $pinnedImages = @{
+        ubuntu = 'ocid1.image.oc1.eu-frankfurt-1.aaaaaaaaeekiht2vsggacys5dn4oejs2lhvmmlkbbnx5sn2jm3sbwzyjrkyq'  ## Canonical-Ubuntu-24.04-2026.11.05-0, amd64, standard
+        ol9    = 'ocid1.image.oc1.eu-frankfurt-1.aaaaaaaaelbpvmolqvvovh3fjhelehvo4jgccrzo2v7rcfovmleb6gwbksbq'  ## Oracle Linux 9, from Nov 13 CLI config (verified AVAILABLE Nov 13)
+    }
+    if (-not $ImageId) { $ImageId = $pinnedImages[$Os] }
+
     ## Resolve user data early — fail fast, before any assembly.
-    ## Type-driven convention: userdata/<Type>.yml (repo root); -UserDataFile overrides.
+    ## Type+OS convention: userdata/<Type>-<Os>.yml (repo root); -UserDataFile overrides.
     if (-not $UserDataFile) {
-        $UserDataFile = "${PSScriptRoot}/../userdata/${Type}.yml"
+        $UserDataFile = "${PSScriptRoot}/../userdata/${Type}-${Os}.yml"
     }
     $udPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($UserDataFile)
     if (-not (Test-Path -LiteralPath $udPath)) {
-        throw "UserDataFile not found: $udPath (expected userdata/${Type}.yml by convention; add it or pass -UserDataFile)"
+        throw "UserDataFile not found: $udPath (expected userdata/${Type}-${Os}.yml by convention; add it or pass -UserDataFile)"
     }
     $udBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($udPath))
 
-    ## --- Name: <type>-az1-fd<fd>-<yyyy-MM-dd-HHmmss>-<random 3-digit> ---
+    ## --- Name: <type>-<os>-az1-fd<fd>-<yyyy-MM-dd-HHmmss>-<random 3-digit> ---
     $timestamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
     $suffix = Get-Random -Minimum 100 -Maximum 999
-    $name = '{0}-az1-fd{1}-{2}-{3}' -f $Type, $FaultDomain, $timestamp, $suffix
+    $name = '{0}-{1}-az1-fd{2}-{3}-{4}' -f $Type, $Os, $FaultDomain, $timestamp, $suffix
 
     ## --- Request assembly (types from Oci.CoreService.Models) ---
     $vnic = New-Object -TypeName 'Oci.CoreService.Models.CreateVnicDetails'
@@ -157,6 +188,8 @@ try {
     $shapeConfig.MemoryInGBs = $MemoryInGBs
 
     ## Bastion plugin enabled at launch (proven working Nov 13).
+    ## Harmless on Ubuntu (Bastion agent not functional there) — the request is accepted;
+    ## kept uniform because this is the proven request shape from the Nov 15 launch.
     $pluginConfig = New-Object -TypeName 'Oci.CoreService.Models.InstanceAgentPluginConfigDetails'
     $pluginConfig.Name = 'Bastion'
     $pluginConfig.DesiredState = 'ENABLED'
@@ -222,7 +255,12 @@ try {
     ## Done
     Write-Host "RUNNING: $name"
     $instance | Select-Object DisplayName, Id, LifecycleState, TimeCreated
-    Write-Host "SSH user on Ubuntu nodes: ubuntu (via bastion)."
+    if ($Os -eq 'ol9') {
+        Write-Host "SSH user on OL9 nodes: opc (via bastion)."
+    }
+    else {
+        Write-Host "SSH user on Ubuntu nodes: ubuntu (Bastion agent unavailable on Ubuntu — access via ctl node)."
+    }
 }
 catch {
     ## What else can we do?

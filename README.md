@@ -71,20 +71,8 @@ The script itself has been parked in the brach called `classic`.
 
 ## Known limitations 
 
-The standard `Launch_Nose.ps1`process creates a node with Ubuntu. 
-Currently the managed ssh agent does not work on Ubuntu.
-A workaround is to create the controller node as Oracle Linux (OL9).
-To do this, override `-UserDatafile` and `-ImageId` when you create , like so:
-```powershell
-./scripts/Launch_Node.ps1 `
--Type ctl `
--SubnetId $bastion_subnet `
--CompartmentId $C `
--FaultDomain 1  `
--SshAuthorizedKey $ctl_pub_key `
--UserDataFile ./userdata/ctl-o9.yml `
--ImageId $image
-```
+The standard `Launch_Node.ps1`process creates a node with Ubuntu for db nodes and ol9 for controller.  
+This is because currently the managed ssh agent does not work on Ubuntu.
 
 ## OCI.PSModules version 
 
@@ -92,6 +80,14 @@ To do this, override `-UserDatafile` and `-ImageId` when you create , like so:
 CommandType     Name                                               Version    Source
 -----------     ----                                               -------    ------
 Cmdlet          <alL>                                              148.0.0    OCI.PSModules.*
+```
+
+## Functions that do not comply with naming standard: 
+```pwsh
+function Test-SshLocalForward {}
+```
+```pwsh
+function Test-SshPublicKeyMaterial {}
 ```
 
 ## Missing or TODO
